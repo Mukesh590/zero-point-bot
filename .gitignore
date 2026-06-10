@@ -1,0 +1,10 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+
+# Runtime state
+bot_state.json
+earnings_cache.json
