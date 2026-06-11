@@ -380,10 +380,18 @@ class Bot:
             log(f"[ENTRY] aborted: available cash ${cash:.2f} below $1 minimum")
             return
 
-        log(f"[ENTRY] {sym}: market BUY notional=${notional:.2f} (100% of cash)")
+        last_price = float(cand["df"]["close"].iloc[-1])
+        qty = int(notional / last_price)
+        if qty < 1:
+            log(f"[ENTRY] aborted: cannot buy 1 whole share of {sym} "
+                f"at ~${last_price:.2f} with ${cash:.2f}")
+            return
+
+        log(f"[ENTRY] {sym}: market BUY qty={qty} shares (~${last_price * qty:.2f} "
+            f"est., last bar close=${last_price:.2f})")
         order = self.trading.submit_order(MarketOrderRequest(
             symbol=sym,
-            notional=notional,
+            qty=qty,
             side=OrderSide.BUY,
             time_in_force=TimeInForce.DAY,
         ))
@@ -393,7 +401,7 @@ class Bot:
             log(f"[ENTRY] ERROR: {exc}")
             return
 
-        qty = float(filled.filled_qty)
+        qty = int(float(filled.filled_qty))
         entry_price = float(filled.filled_avg_price)
         entry_time = filled.filled_at.astimezone(ET)
         # Round the TP UP to the cent so the fill is never below +0.48%.
@@ -432,15 +440,16 @@ class Bot:
 
     def place_tp(self, sym: str, qty: float, tp_price: float):
         """Place the GTC take-profit limit sell -- the only exit mechanism."""
+        whole_qty = int(qty)
         try:
             tp = self.trading.submit_order(LimitOrderRequest(
                 symbol=sym,
-                qty=qty,
+                qty=whole_qty,
                 side=OrderSide.SELL,
                 time_in_force=TimeInForce.GTC,
                 limit_price=tp_price,
             ))
-            log(f"[TP] GTC limit sell placed: {sym} qty={qty} @ {tp_price:.2f}")
+            log(f"[TP] GTC limit sell placed: {sym} qty={whole_qty} @ {tp_price:.2f}")
             return tp.id
         except Exception as exc:
             log(f"[TP] ERROR placing GTC limit sell for {sym}: {exc}")
