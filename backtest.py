@@ -47,7 +47,7 @@ SIGNAL_LAST_BAR_CLOSE = time(15, 30)
 MARKET_CLOSE = time(16, 0)
 
 STARTING_CAPITAL = 100_000.0
-SLIPPAGE_PCT = 0.0005          # 0.05% entry slippage
+SLIPPAGE_PCT = 0.0005
 MAX_HOLD_DAYS = 30
 
 FOMC_DAYS = {
@@ -55,6 +55,8 @@ FOMC_DAYS = {
     date(2026, 6, 17), date(2026, 7, 29), date(2026, 9, 16),
     date(2026, 10, 28), date(2026, 12, 9),
 }
+
+STOP_LEVELS = [None, 0.005, 0.010, 0.015, 0.020, 0.030]  # None = no stop
 
 # ---------------------------------------------------------------------------
 # Indicator math (identical to indicators.py)
@@ -81,7 +83,6 @@ def rsi_wilder(close: pd.Series, period: int = 14) -> pd.Series:
 # ---------------------------------------------------------------------------
 
 def fetch_15m(symbols):
-    """Download 15-min bars for up to 60 days (yfinance limit)."""
     print("Fetching 15-min bars (60 days)...")
     raw = yf.download(
         symbols, period="60d", interval="15m",
@@ -90,16 +91,12 @@ def fetch_15m(symbols):
     out = {}
     for sym in symbols:
         try:
-            if len(symbols) == 1:
-                df = raw.copy()
-            else:
-                df = raw[sym].copy()
+            df = raw.copy() if len(symbols) == 1 else raw[sym].copy()
             df.columns = [c.lower() for c in df.columns]
             df.index = pd.to_datetime(df.index)
             if df.index.tz is None:
                 df.index = df.index.tz_localize("UTC")
             df.index = df.index.tz_convert(ET)
-            # Regular trading hours only: bars opening 09:30..15:45 ET
             t = pd.Series(df.index.time, index=df.index)
             df = df[(t >= time(9, 30)) & (t <= time(15, 45))]
             df = df.dropna(subset=["close"])
@@ -112,7 +109,6 @@ def fetch_15m(symbols):
 
 
 def fetch_daily(symbols):
-    """Download daily bars for 6 months for trend context."""
     print("Fetching daily bars (6 months)...")
     raw = yf.download(
         symbols, period="6mo", interval="1d",
@@ -121,10 +117,7 @@ def fetch_daily(symbols):
     out = {}
     for sym in symbols:
         try:
-            if len(symbols) == 1:
-                df = raw.copy()
-            else:
-                df = raw[sym].copy()
+            df = raw.copy() if len(symbols) == 1 else raw[sym].copy()
             df.columns = [c.lower() for c in df.columns]
             df.index = pd.to_datetime(df.index)
             df = df.dropna(subset=["close"])
@@ -136,7 +129,6 @@ def fetch_daily(symbols):
 
 
 def fetch_earnings_blackouts(symbols):
-    """Return {symbol: set of blackout dates}."""
     print("Fetching earnings blackout dates...")
     blackouts = {}
     for sym in symbols:
@@ -162,13 +154,11 @@ def fetch_earnings_blackouts(symbols):
                     df = tk.get_earnings_dates(limit=20)
                     if df is not None and not df.empty:
                         for ts in df.index:
-                            d = ts.date() if hasattr(ts, "date") else ts
-                            dates.append(d)
+                            dates.append(ts.date() if hasattr(ts, "date") else ts)
                 except Exception:
                     pass
             for d in dates:
                 blocked.add(d)
-                # block the trading day before earnings too
                 prev = d - timedelta(days=1)
                 while prev.weekday() >= 5:
                     prev -= timedelta(days=1)
@@ -180,18 +170,12 @@ def fetch_earnings_blackouts(symbols):
     return blackouts
 
 # ---------------------------------------------------------------------------
-# Signal evaluation (mirrors bot.py evaluate_symbol exactly)
+# Signal evaluation
 # ---------------------------------------------------------------------------
 
 def evaluate_bar(df_up_to_bar: pd.DataFrame):
-    """
-    Given a slice of 15-min bars ending at the current bar,
-    return a signal dict or None.
-    df_up_to_bar must have at least MIN_BARS_REQUIRED rows.
-    """
     if len(df_up_to_bar) < MIN_BARS_REQUIRED:
         return None
-
     close = df_up_to_bar["close"]
     ema_fast = ema(close, EMA_FAST)
     ema_slow = ema(close, EMA_SLOW)
@@ -209,8 +193,6 @@ def evaluate_bar(df_up_to_bar: pd.DataFrame):
     vol = float(df_up_to_bar["volume"].iloc[-1])
     avg_vol = float(df_up_to_bar["volume"].iloc[-VOLUME_AVG_BARS:].mean())
     vol_ratio = vol / avg_vol if avg_vol > 0 else 0.0
-
-    # Volume filter: must be > 1.0x average
     if vol_ratio <= 1.0:
         return None
 
@@ -224,14 +206,12 @@ def evaluate_bar(df_up_to_bar: pd.DataFrame):
 
 
 def time_confidence_ok(df_up_to_bar: pd.DataFrame, bar_time: datetime) -> bool:
-    """Check the time-confidence gate (mirrors bot.py time_confidence)."""
     if len(df_up_to_bar) < RANGE_BARS:
         return False
     recent = df_up_to_bar.iloc[-RANGE_BARS:]
     bar_range_pct = float(((recent["high"] - recent["low"]) / recent["close"]).mean())
     if bar_range_pct <= 0:
         return False
-
     bars_needed = (TP_PCT / bar_range_pct) * SAFETY_FACTOR
     session_close = bar_time.replace(hour=15, minute=30, second=0, microsecond=0)
     minutes_remaining = (session_close - bar_time).total_seconds() / 60.0
@@ -241,7 +221,6 @@ def time_confidence_ok(df_up_to_bar: pd.DataFrame, bar_time: datetime) -> bool:
 
 
 def score_candidates(cands: list) -> list:
-    """Min-max normalize and compute composite score (mirrors bot.py)."""
     def minmax(values):
         lo, hi = min(values), max(values)
         if hi == lo:
@@ -259,25 +238,27 @@ def score_candidates(cands: list) -> list:
 # Core backtest engine
 # ---------------------------------------------------------------------------
 
-def run_backtest(bars_15m: dict, bars_daily: dict, blackouts: dict):
+def run_backtest(bars_15m: dict, bars_daily: dict, blackouts: dict,
+                 stop_pct: float = None):
     """
-    Event-driven backtest over the shared 15-min bar universe.
-    Tracks mark-to-market equity at every bar so drawdown is realistic.
-    Returns (trades_df, equity_curve).
+    Event-driven backtest. stop_pct is a positive fraction (e.g. 0.005 = -0.5%
+    stop). None means no stop (live bot behaviour).
+
+    Tracks mark-to-market equity each bar and MAE (max adverse excursion)
+    using 15-min bar lows for every trade.
+
+    Returns (trades_df, equity_curve_df).
     """
     all_times = sorted(set(
         ts for sym_df in bars_15m.values() for ts in sym_df.index
     ))
 
     trades = []
-    # realized_equity = cash available (not in a trade)
     realized_equity = STARTING_CAPITAL
     equity_curve = []
-
     open_trade = None
 
     def _mtm_equity(bar_close):
-        """Mark-to-market equity: realized + unrealized value of open position."""
         if open_trade is None:
             return realized_equity
         sym = open_trade["symbol"]
@@ -288,73 +269,77 @@ def run_backtest(bars_15m: dict, bars_daily: dict, blackouts: dict):
         unrealized = (price - open_trade["entry_price"]) * open_trade["qty"]
         return realized_equity + open_trade["cost_basis"] + unrealized
 
+    def _close_trade(sym, exit_price, bar_date, days_held, outcome):
+        nonlocal realized_equity, open_trade
+        pnl_pct = (exit_price / open_trade["entry_price"] - 1.0) * 100.0
+        pnl_dollars = (exit_price - open_trade["entry_price"]) * open_trade["qty"]
+        mae_pct = (open_trade["lowest_low"] / open_trade["entry_price"] - 1.0) * 100.0
+        realized_equity += open_trade["cost_basis"] + pnl_dollars
+        trades.append({
+            "symbol": sym,
+            "entry_date": open_trade["entry_date"].isoformat(),
+            "entry_price": round(open_trade["entry_price"], 4),
+            "exit_date": bar_date.isoformat() if not isinstance(bar_date, str) else bar_date,
+            "exit_price": round(exit_price, 4),
+            "pnl_pct": round(pnl_pct, 4),
+            "pnl_dollars": round(pnl_dollars, 2),
+            "days_held": days_held,
+            "max_adverse_excursion_pct": round(mae_pct, 4),
+            "outcome": outcome,
+        })
+        open_trade = None
+
     for bar_close in all_times:
         bar_date = bar_close.date()
         bar_time_et = bar_close.time()
 
-        # --- Check if open trade has hit TP or timeout ---
         if open_trade is not None:
             sym = open_trade["symbol"]
             if sym in bars_15m and bar_close in bars_15m[sym].index:
-                bar_high = float(bars_15m[sym].loc[bar_close, "high"])
+                bar_row = bars_15m[sym].loc[bar_close]
+                bar_high = float(bar_row["high"])
+                bar_low = float(bar_row["low"])
                 days_held = (bar_date - open_trade["entry_date"]).days
 
+                # Update MAE tracker
+                open_trade["lowest_low"] = min(open_trade["lowest_low"], bar_low)
+
+                # TP check (takes priority — GTC order already resting)
                 if bar_high >= open_trade["tp_price"]:
-                    exit_price = open_trade["tp_price"]
-                    pnl_pct = (exit_price / open_trade["entry_price"] - 1.0) * 100.0
-                    pnl_dollars = (exit_price - open_trade["entry_price"]) * open_trade["qty"]
-                    realized_equity += open_trade["cost_basis"] + pnl_dollars
-                    trades.append({
-                        "symbol": sym,
-                        "entry_date": open_trade["entry_date"].isoformat(),
-                        "entry_price": round(open_trade["entry_price"], 4),
-                        "exit_date": bar_date.isoformat(),
-                        "exit_price": round(exit_price, 4),
-                        "pnl_pct": round(pnl_pct, 4),
-                        "pnl_dollars": round(pnl_dollars, 2),
-                        "days_held": days_held,
-                        "outcome": "TP_HIT",
-                    })
-                    open_trade = None
-                    equity_curve.append({"timestamp": bar_close, "equity": realized_equity})
+                    _close_trade(sym, open_trade["tp_price"], bar_date,
+                                 days_held, "TP_HIT")
+                    equity_curve.append({"timestamp": bar_close,
+                                         "equity": realized_equity})
                     continue
 
-                elif days_held >= MAX_HOLD_DAYS:
+                # Stop check
+                if stop_pct is not None and bar_low <= open_trade["stop_price"]:
+                    _close_trade(sym, open_trade["stop_price"], bar_date,
+                                 days_held, "STOP_HIT")
+                    equity_curve.append({"timestamp": bar_close,
+                                         "equity": realized_equity})
+                    continue
+
+                # 30-day timeout
+                if days_held >= MAX_HOLD_DAYS:
                     exit_price = float(bars_15m[sym].loc[bar_close, "close"])
-                    pnl_pct = (exit_price / open_trade["entry_price"] - 1.0) * 100.0
-                    pnl_dollars = (exit_price - open_trade["entry_price"]) * open_trade["qty"]
-                    realized_equity += open_trade["cost_basis"] + pnl_dollars
-                    trades.append({
-                        "symbol": sym,
-                        "entry_date": open_trade["entry_date"].isoformat(),
-                        "entry_price": round(open_trade["entry_price"], 4),
-                        "exit_date": bar_date.isoformat(),
-                        "exit_price": round(exit_price, 4),
-                        "pnl_pct": round(pnl_pct, 4),
-                        "pnl_dollars": round(pnl_dollars, 2),
-                        "days_held": days_held,
-                        "outcome": "TIMEOUT",
-                    })
-                    open_trade = None
-                    equity_curve.append({"timestamp": bar_close, "equity": realized_equity})
+                    _close_trade(sym, exit_price, bar_date, days_held, "TIMEOUT")
+                    equity_curve.append({"timestamp": bar_close,
+                                         "equity": realized_equity})
                     continue
 
-        # Record mark-to-market equity this bar
+        # Mark-to-market equity this bar
         equity_curve.append({"timestamp": bar_close, "equity": _mtm_equity(bar_close)})
 
-        # --- Skip if already in a position ---
         if open_trade is not None:
             continue
 
-        # --- Check signal window ---
         if not (SIGNAL_FIRST_BAR_OPEN <= bar_time_et <= SIGNAL_LAST_BAR_CLOSE):
             continue
 
-        # --- Skip FOMC and earnings blackouts ---
         if bar_date in FOMC_DAYS:
             continue
 
-        # --- Evaluate each symbol ---
         candidates = []
         for sym, df in bars_15m.items():
             df_slice = df[df.index <= bar_close]
@@ -376,104 +361,89 @@ def run_backtest(bars_15m: dict, bars_daily: dict, blackouts: dict):
         if not candidates:
             continue
 
-        # --- Score and pick winner ---
         ranked = score_candidates(candidates)
         winner = ranked[0]
         sym = winner["symbol"]
 
-        # --- Enter trade ---
         raw_entry = winner["close"] * (1.0 + SLIPPAGE_PCT)
         qty = math.floor(realized_equity / raw_entry)
         if qty < 1:
             continue
-        cost_basis = qty * raw_entry       # cash deployed
-        realized_equity -= cost_basis      # cash leaves the account
+        cost_basis = qty * raw_entry
+        realized_equity -= cost_basis
         tp_price = math.ceil(raw_entry * (1.0 + TP_PCT) * 100) / 100.0
+        stop_price = raw_entry * (1.0 - stop_pct) if stop_pct else None
 
         open_trade = {
             "symbol": sym,
             "entry_date": bar_date,
             "entry_price": raw_entry,
             "tp_price": tp_price,
+            "stop_price": stop_price,
             "qty": qty,
             "cost_basis": cost_basis,
+            "lowest_low": raw_entry,   # MAE tracker starts at entry
         }
 
-    # Force-close any position still open when data ends (label DATA_END)
+    # Force-close any position still open when data ends
     if open_trade is not None:
         sym = open_trade["symbol"]
         df = bars_15m[sym]
         exit_price = float(df["close"].iloc[-1])
         days_held = (df.index[-1].date() - open_trade["entry_date"]).days
-        pnl_pct = (exit_price / open_trade["entry_price"] - 1.0) * 100.0
-        pnl_dollars = (exit_price - open_trade["entry_price"]) * open_trade["qty"]
-        realized_equity += open_trade["cost_basis"] + pnl_dollars
-        trades.append({
-            "symbol": sym,
-            "entry_date": open_trade["entry_date"].isoformat(),
-            "entry_price": round(open_trade["entry_price"], 4),
-            "exit_date": df.index[-1].date().isoformat(),
-            "exit_price": round(exit_price, 4),
-            "pnl_pct": round(pnl_pct, 4),
-            "pnl_dollars": round(pnl_dollars, 2),
-            "days_held": days_held,
-            "outcome": "DATA_END",
-        })
-        # Append the final resolved equity
+        _close_trade(sym, exit_price, df.index[-1].date(), days_held, "DATA_END")
         equity_curve.append({
             "timestamp": df.index[-1] + pd.Timedelta(minutes=15),
             "equity": realized_equity,
         })
 
     trades_df = pd.DataFrame(trades) if trades else pd.DataFrame(
-        columns=["symbol", "entry_date", "entry_price", "exit_date",
-                 "exit_price", "pnl_pct", "pnl_dollars", "days_held", "outcome"]
+        columns=["symbol", "entry_date", "entry_price", "exit_date", "exit_price",
+                 "pnl_pct", "pnl_dollars", "days_held",
+                 "max_adverse_excursion_pct", "outcome"]
     )
     equity_curve_df = pd.DataFrame(equity_curve).set_index("timestamp")
     return trades_df, equity_curve_df
-
 
 # ---------------------------------------------------------------------------
 # Metrics
 # ---------------------------------------------------------------------------
 
-def compute_metrics(trades_df: pd.DataFrame, equity_curve: pd.DataFrame):
+def compute_metrics(trades_df: pd.DataFrame, equity_curve: pd.DataFrame,
+                    verbose: bool = True):
     if trades_df.empty:
-        print("\nNo trades generated in backtest period.")
+        if verbose:
+            print("\nNo trades generated.")
         return {}
 
-    # DATA_END = position still open when data ran out (not a real loss)
     closed = trades_df[trades_df["outcome"] != "DATA_END"]
     data_end = trades_df[trades_df["outcome"] == "DATA_END"]
-
     total = len(trades_df)
     total_closed = len(closed)
     winners = closed[closed["outcome"] == "TP_HIT"]
     timeouts = closed[closed["outcome"] == "TIMEOUT"]
+    stopped = closed[closed["outcome"] == "STOP_HIT"]
     win_rate = len(winners) / total_closed * 100 if total_closed > 0 else float("nan")
 
     avg_days_winners = winners["days_held"].mean() if len(winners) else float("nan")
-    avg_days_losers = timeouts["days_held"].mean() if len(timeouts) else float("nan")
+    avg_days_losers = (closed[closed["outcome"] != "TP_HIT"]["days_held"].mean()
+                       if len(closed[closed["outcome"] != "TP_HIT"]) else float("nan"))
     avg_pnl = closed["pnl_dollars"].mean() if len(closed) else float("nan")
 
-    # Max consecutive losses (closed trades only)
     outcomes = list(closed["outcome"])
     max_consec_loss = cur_loss = 0
     for o in outcomes:
-        if o == "TIMEOUT":
+        if o != "TP_HIT":
             cur_loss += 1
             max_consec_loss = max(max_consec_loss, cur_loss)
         else:
             cur_loss = 0
 
-    # Equity-based drawdown (mark-to-market)
     eq = equity_curve["equity"]
     rolling_max = eq.cummax()
     drawdown = (eq - rolling_max) / rolling_max * 100
     max_drawdown = drawdown.min()
 
-    # Sharpe ratio from daily equity returns (avoids per-trade std≈0 artifact
-    # when all winners hit the same fixed TP percentage)
     daily_eq = equity_curve["equity"].resample("1D").last().dropna()
     daily_ret = daily_eq.pct_change().dropna()
     if len(daily_ret) > 1 and daily_ret.std() > 0:
@@ -483,45 +453,126 @@ def compute_metrics(trades_df: pd.DataFrame, equity_curve: pd.DataFrame):
 
     final_equity = equity_curve["equity"].iloc[-1]
     mtm_return = (final_equity / STARTING_CAPITAL - 1.0) * 100
-    # Closed-trades-only return (excl. open position at data end)
     closed_pnl = closed["pnl_dollars"].sum() if len(closed) else 0.0
     closed_return = closed_pnl / STARTING_CAPITAL * 100
+    worst_loss = closed["pnl_pct"].min() if len(closed) else float("nan")
 
-    avg_days_w_str = f"{avg_days_winners:.1f}" if not math.isnan(avg_days_winners) else "n/a"
-    avg_days_l_str = f"{avg_days_losers:.1f}" if not math.isnan(avg_days_losers) else "n/a"
-    avg_pnl_str = f"${avg_pnl:,.2f}" if not math.isnan(avg_pnl) else "n/a"
-    sharpe_str = f"{sharpe:.2f}" if not math.isnan(sharpe) else "n/a"
+    if verbose:
+        avg_days_w_str = f"{avg_days_winners:.1f}" if not math.isnan(avg_days_winners) else "n/a"
+        avg_days_l_str = f"{avg_days_losers:.1f}" if not math.isnan(avg_days_losers) else "n/a"
+        avg_pnl_str = f"${avg_pnl:,.2f}" if not math.isnan(avg_pnl) else "n/a"
+        sharpe_str = f"{sharpe:.2f}" if not math.isnan(sharpe) else "n/a"
 
-    print("\n" + "=" * 60)
-    print("  BACKTEST RESULTS — 0.48% COMPOUNDING STRATEGY")
-    print("=" * 60)
-    print(f"  Total trades:           {total}  ({total_closed} closed, {len(data_end)} open at data end)")
-    print(f"  Win rate (TP hit):      {win_rate:.1f}%  (of {total_closed} closed trades)")
-    print(f"  Avg days held (W):      {avg_days_w_str}")
-    print(f"  Avg days held (L):      {avg_days_l_str}  (TIMEOUT only)")
-    print(f"  Avg P&L per trade:      {avg_pnl_str}  (closed trades)")
-    print(f"  Max consecutive losses: {max_consec_loss}")
-    print(f"  Max drawdown:           {max_drawdown:.2f}%  (mark-to-market)")
-    print(f"  Sharpe ratio:           {sharpe_str}  (annualized, daily equity returns)")
-    print(f"  Starting capital:       ${STARTING_CAPITAL:,.2f}")
-    print(f"  Final equity (M2M):     ${final_equity:,.2f}")
-    print(f"  Return (closed only):   {closed_return:.2f}%")
-    print(f"  Return (mark-to-mkt):   {mtm_return:.2f}%")
-    if not data_end.empty:
-        for _, t in data_end.iterrows():
-            print(f"\n  NOTE: {t['symbol']} still open at data end "
-                  f"(held {t['days_held']}d, unrealized {t['pnl_pct']:.2f}%). "
-                  f"Live bot continues holding — 30-day TP target still active.")
-    print("=" * 60)
+        print("\n" + "=" * 60)
+        print("  BACKTEST RESULTS — 0.48% COMPOUNDING STRATEGY")
+        print("=" * 60)
+        print(f"  Total trades:           {total}  ({total_closed} closed, {len(data_end)} open at data end)")
+        print(f"  Win rate (TP hit):      {win_rate:.1f}%  (of {total_closed} closed trades)")
+        print(f"  TP hits / stops / TO:   {len(winners)} / {len(stopped)} / {len(timeouts)}")
+        print(f"  Avg days held (W):      {avg_days_w_str}")
+        print(f"  Avg days held (L):      {avg_days_l_str}")
+        print(f"  Avg P&L per trade:      {avg_pnl_str}  (closed trades)")
+        print(f"  Max consecutive losses: {max_consec_loss}")
+        print(f"  Max drawdown:           {max_drawdown:.2f}%  (mark-to-market)")
+        print(f"  Sharpe ratio:           {sharpe_str}  (annualized, daily equity returns)")
+        print(f"  Starting capital:       ${STARTING_CAPITAL:,.2f}")
+        print(f"  Final equity (M2M):     ${final_equity:,.2f}")
+        print(f"  Return (closed only):   {closed_return:.2f}%")
+        print(f"  Return (mark-to-mkt):   {mtm_return:.2f}%")
+        if not data_end.empty:
+            for _, t in data_end.iterrows():
+                print(f"\n  NOTE: {t['symbol']} still open at data end "
+                      f"(held {t['days_held']}d, unrealized {t['pnl_pct']:.2f}%). "
+                      f"Live bot continues holding — 30-day TP target still active.")
+        print("=" * 60)
 
     return {
-        "total_trades": total, "win_rate": win_rate,
-        "avg_days_winners": avg_days_winners, "avg_days_losers": avg_days_losers,
+        "total_trades": total, "total_closed": total_closed,
+        "tp_hits": len(winners), "stopped": len(stopped), "timeouts": len(timeouts),
+        "win_rate": win_rate, "avg_days_winners": avg_days_winners,
         "avg_pnl": avg_pnl, "max_consec_losses": max_consec_loss,
         "max_drawdown": max_drawdown, "sharpe": sharpe,
-        "final_equity": final_equity, "total_return": mtm_return,
+        "final_equity": final_equity, "closed_return": closed_return,
+        "mtm_return": mtm_return, "worst_loss": worst_loss,
     }
 
+# ---------------------------------------------------------------------------
+# Stop comparison
+# ---------------------------------------------------------------------------
+
+def run_stop_comparison(bars_15m, bars_daily, blackouts):
+    """Run 6 scenarios (no stop + 5 stop levels), print table, return curves."""
+    print("\n" + "=" * 70)
+    print("  STOP LEVEL COMPARISON")
+    print("=" * 70)
+
+    scenarios = []
+    equity_curves = {}
+
+    for stop in STOP_LEVELS:
+        label = "NO STOP" if stop is None else f"-{stop*100:.1f}%"
+        trades_df, eq_curve = run_backtest(
+            bars_15m, bars_daily, blackouts, stop_pct=stop
+        )
+        m = compute_metrics(trades_df, eq_curve, verbose=False)
+        m["label"] = label
+        m["equity_curve"] = eq_curve
+        scenarios.append(m)
+        equity_curves[label] = eq_curve
+
+    # Table header
+    hdr = (f"{'Stop Level':>10} | {'Final Equity':>13} | {'Return':>8} | "
+           f"{'Win Rate':>9} | {'TP Hits':>8} | {'Stopped':>8} | "
+           f"{'Max DD':>8} | {'Worst Loss':>11}")
+    sep = "-" * len(hdr)
+    print(f"\n{hdr}")
+    print(sep)
+    for s in scenarios:
+        wr = f"{s['win_rate']:.1f}%" if not math.isnan(s.get("win_rate", float("nan"))) else "n/a"
+        dd = f"{s['max_drawdown']:.2f}%" if not math.isnan(s.get("max_drawdown", float("nan"))) else "n/a"
+        wl = f"{s['worst_loss']:.2f}%" if not math.isnan(s.get("worst_loss", float("nan"))) else "n/a"
+        print(
+            f"{s['label']:>10} | "
+            f"${s['final_equity']:>12,.2f} | "
+            f"{s['mtm_return']:>7.2f}% | "
+            f"{wr:>9} | "
+            f"{s['tp_hits']:>8} | "
+            f"{s['stopped']:>8} | "
+            f"{dd:>8} | "
+            f"{wl:>11}"
+        )
+    print(sep)
+
+    return scenarios, equity_curves
+
+
+def plot_stop_comparison(equity_curves: dict):
+    """Equity curves for all stop scenarios on one chart."""
+    colors = ["#4fc3f7", "#66bb6a", "#ffb74d", "#ff8a65", "#ef5350", "#ce93d8"]
+    fig, ax = plt.subplots(figsize=(16, 8))
+    fig.patch.set_facecolor("#0f0f1a")
+    ax.set_facecolor("#0f0f1a")
+    ax.tick_params(colors="#cccccc")
+    for spine in ax.spines.values():
+        spine.set_edgecolor("#333355")
+
+    ax.axhline(STARTING_CAPITAL, color="#555577", linewidth=0.8,
+               linestyle="--", label="Starting capital")
+
+    for (label, eq_curve), color in zip(equity_curves.items(), colors):
+        eq = eq_curve["equity"]
+        ax.plot(eq.index, eq.values, color=color, linewidth=1.6, label=label)
+
+    ax.set_ylabel("Equity ($)", color="#cccccc")
+    ax.set_xlabel("Date", color="#cccccc")
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"${x:,.0f}"))
+    ax.set_title("Stop Level Comparison — Equity Curves", color="white", fontsize=13)
+    ax.legend(facecolor="#1a1a2e", labelcolor="white", fontsize=9)
+    plt.tight_layout()
+    plt.savefig("backtest_stop_comparison.png", dpi=150, bbox_inches="tight",
+                facecolor=fig.get_facecolor())
+    plt.close()
+    print("  Saved: backtest_stop_comparison.png")
 
 # ---------------------------------------------------------------------------
 # Charts
@@ -543,15 +594,13 @@ def plot_equity_curve(equity_curve: pd.DataFrame, trades_df: pd.DataFrame):
 
     ax1.plot(eq.index, eq.values, color="#4fc3f7", linewidth=1.5, label="Equity")
     ax1.fill_between(eq.index, STARTING_CAPITAL, eq.values,
-                     where=eq.values >= STARTING_CAPITAL,
-                     alpha=0.15, color="#4fc3f7")
+                     where=eq.values >= STARTING_CAPITAL, alpha=0.15, color="#4fc3f7")
     ax1.fill_between(eq.index, STARTING_CAPITAL, eq.values,
-                     where=eq.values < STARTING_CAPITAL,
-                     alpha=0.15, color="#ef5350")
+                     where=eq.values < STARTING_CAPITAL, alpha=0.15, color="#ef5350")
     ax1.axhline(STARTING_CAPITAL, color="#555577", linewidth=0.8, linestyle="--")
     ax1.set_ylabel("Equity ($)", color="#cccccc")
     ax1.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"${x:,.0f}"))
-    ax1.set_title("Equity Curve — 0.48% Compounding Strategy", color="white", fontsize=13)
+    ax1.set_title("Equity Curve — 0.48% Compounding Strategy (No Stop)", color="white", fontsize=13)
     ax1.legend(facecolor="#1a1a2e", labelcolor="white")
 
     ax2.fill_between(drawdown.index, 0, drawdown.values, color="#ef5350", alpha=0.8)
@@ -568,8 +617,11 @@ def plot_equity_curve(equity_curve: pd.DataFrame, trades_df: pd.DataFrame):
 def plot_signals(bars_15m: dict, trades_df: pd.DataFrame):
     if trades_df.empty:
         return
-    # Pick best performing symbol by total P&L
-    by_sym = trades_df.groupby("symbol")["pnl_dollars"].sum()
+    # Use closed trades for best-symbol selection
+    closed = trades_df[trades_df["outcome"] != "DATA_END"]
+    if closed.empty:
+        return
+    by_sym = closed.groupby("symbol")["pnl_dollars"].sum()
     best_sym = by_sym.idxmax()
     df = bars_15m.get(best_sym)
     if df is None or df.empty:
@@ -587,14 +639,11 @@ def plot_signals(bars_15m: dict, trades_df: pd.DataFrame):
         spine.set_edgecolor("#333355")
 
     ax.plot(df.index, df["close"], color="#90caf9", linewidth=0.9, label=f"{best_sym} close")
-
-    # Plot EMA lines
     ax.plot(df.index, ema(df["close"], EMA_FAST), color="#ffb74d",
             linewidth=0.7, alpha=0.8, label="EMA9")
     ax.plot(df.index, ema(df["close"], EMA_SLOW), color="#ce93d8",
             linewidth=0.7, alpha=0.8, label="EMA21")
 
-    # Entry markers
     for _, t in sym_trades.iterrows():
         entry_ts = df[df.index.date == t["entry_date"].date()]
         if not entry_ts.empty:
@@ -609,12 +658,11 @@ def plot_signals(bars_15m: dict, trades_df: pd.DataFrame):
 
     entry_patch = mpatches.Patch(color="#26c6da", label="Entry")
     win_patch = mpatches.Patch(color="#66bb6a", label="Exit TP")
-    loss_patch = mpatches.Patch(color="#ef5350", label="Exit Timeout")
+    loss_patch = mpatches.Patch(color="#ef5350", label="Exit Loss/Timeout")
     ax.legend(handles=[entry_patch, win_patch, loss_patch] +
               ax.get_legend_handles_labels()[0][1:],
               facecolor="#1a1a2e", labelcolor="white", fontsize=8)
-
-    ax.set_title(f"Price + Signals — {best_sym} (best performing symbol)",
+    ax.set_title(f"Price + Signals — {best_sym} (best performing symbol, no stop)",
                  color="white", fontsize=13)
     ax.set_ylabel("Price ($)", color="#cccccc")
     ax.set_xlabel("Date", color="#cccccc")
@@ -628,7 +676,6 @@ def plot_signals(bars_15m: dict, trades_df: pd.DataFrame):
 def plot_monthly_returns(trades_df: pd.DataFrame):
     if trades_df.empty:
         return
-
     trades_df = trades_df.copy()
     trades_df["exit_date"] = pd.to_datetime(trades_df["exit_date"])
     trades_df["year"] = trades_df["exit_date"].dt.year
@@ -639,7 +686,6 @@ def plot_monthly_returns(trades_df: pd.DataFrame):
         return
 
     years = sorted(monthly["year"].unique())
-    months = list(range(1, 13))
     month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -671,8 +717,7 @@ def plot_monthly_returns(trades_df: pd.DataFrame):
                         fontsize=8, color="black" if abs(val) < vmax * 0.6 else "white")
 
     plt.colorbar(im, ax=ax, label="Total P&L %")
-    ax.set_title("Monthly Returns Heatmap — 0.48% Strategy",
-                 color="white", fontsize=13)
+    ax.set_title("Monthly Returns Heatmap — 0.48% Strategy", color="white", fontsize=13)
     for spine in ax.spines.values():
         spine.set_edgecolor("#333355")
 
@@ -682,14 +727,13 @@ def plot_monthly_returns(trades_df: pd.DataFrame):
     plt.close()
     print("  Saved: backtest_monthly.png")
 
-
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
     print("\n" + "=" * 60)
-    print("  0.48% COMPOUNDING STRATEGY — VECTORBT-STYLE BACKTEST")
+    print("  0.48% COMPOUNDING STRATEGY — BACKTEST + STOP ANALYSIS")
     print("=" * 60)
 
     bars_15m = fetch_15m(SYMBOLS)
@@ -697,23 +741,28 @@ def main():
     blackouts = fetch_earnings_blackouts(SYMBOLS)
 
     if not bars_15m:
-        print("ERROR: No 15-min data available. Cannot run backtest.")
+        print("ERROR: No 15-min data available.")
         return
 
-    print("\nRunning backtest...")
-    trades_df, equity_curve = run_backtest(bars_15m, bars_daily, blackouts)
+    # --- Primary backtest (no stop, exact live bot behaviour) ---
+    print("\nRunning primary backtest (no stop)...")
+    trades_df, equity_curve = run_backtest(bars_15m, bars_daily, blackouts,
+                                           stop_pct=None)
+    compute_metrics(trades_df, equity_curve, verbose=True)
 
-    metrics = compute_metrics(trades_df, equity_curve)
-
-    # Save trade log
     trades_df.to_csv("backtest_trades.csv", index=False)
-    print(f"\n  Saved: backtest_trades.csv  ({len(trades_df)} trades)")
+    print(f"\n  Saved: backtest_trades.csv  ({len(trades_df)} trades, MAE column included)")
 
-    # Charts
-    print("\nGenerating charts...")
+    print("\nGenerating base charts...")
     plot_equity_curve(equity_curve, trades_df)
     plot_signals(bars_15m, trades_df)
     plot_monthly_returns(trades_df)
+
+    # --- Stop comparison ---
+    scenarios, equity_curves = run_stop_comparison(bars_15m, bars_daily, blackouts)
+
+    print("\nGenerating stop comparison chart...")
+    plot_stop_comparison(equity_curves)
 
     print("\nDone.\n")
 
